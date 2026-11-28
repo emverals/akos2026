@@ -1,0 +1,121 @@
+#define _POSIX_C_SOURCE 200809L
+#include "common.h"
+#include <arpa/inet.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+int visible(const World *w, int a, int b) {
+  const Tank *p = &w->t[a], *q = &w->t[b];
+  if (a == b || p->hp <= 0 || q->hp <= 0 || p->team == q->team)
+    return 0;
+  int dx = (q->x > p->x) - (q->x < p->x), dy = (q->y > p->y) - (q->y < p->y);
+  if (dx && dy)
+    return 0;
+  int dist = abs(q->x - p->x) + abs(q->y - p->y);
+  if (dist > p->range)
+    return 0;
+  for (int k = 1; k <= dist; k++) {
+    int x = p->x + dx * k, y = p->y + dy * k;
+    if (w->map[y * w->w + x] == '#')
+      return 0;
+    for (int j = 0; j < w->n; j++)
+      if (j != a && w->t[j].hp > 0 && w->t[j].x == x && w->t[j].y == y)
+        return j == b;
+  }
+  return 0;
+}
+void pack(const World *w, char *out, size_t size) {
+  int n = snprintf(out, size, "%d %d %d %d %d %s", w->tick, w->w, w->h, w->n,
+                   w->strategy, w->map);
+  if (n < 0 || (size_t)n >= size)
+    return;
+  for (int i = 0; i < w->n; i++) {
+    int k = snprintf(out + n, size - (size_t)n, " %d,%d,%d,%d,%d", w->t[i].team,
+                     w->t[i].x, w->t[i].y, w->t[i].hp, w->t[i].range);
+    if (k < 0 || (size_t)k >= size - (size_t)n)
+      return;
+    n += k;
+  }
+}
+/* Проверяем границы снимка до обращения к карте. */
+static int number(const char **input, char separator, int *value) {
+  char *end;
+  errno = 0;
+  long n = strtol(*input, &end, 10);
+  if (end == *input || errno || n < INT_MIN || n > INT_MAX || *end != separator)
+    return 0;
+  *value = (int)n;
+  *input = end + (separator != 0);
+  return 1;
+}
+int unpack(World *w, const char *s) {
+  char buf[LINE];
+  if (strlen(s) >= sizeof buf)
+    return -1;
+  strcpy(buf, s);
+  char *save = NULL, *tok = strtok_r(buf, " \r\n", &save);
+  int vals[5];
+  for (int i = 0; i < 5; i++) {
+    const char *p = tok;
+    if (!tok || !number(&p, 0, &vals[i]))
+      return -1;
+    tok = strtok_r(NULL, " \r\n", &save);
+  }
+  w->tick = vals[0];
+  w->w = vals[1];
+  w->h = vals[2];
+  w->n = vals[3];
+  w->strategy = vals[4];
+  if (!tok || w->tick < 0 || w->w < 1 || w->h < 1 || w->w > MAXW ||
+      w->h > MAXW || w->n < 1 || w->n > MAXT || w->strategy < 0 ||
+      w->strategy > 1 || strlen(tok) != (size_t)(w->w * w->h))
+    return -1;
+  for (int i = 0; i < w->w * w->h; i++)
+    if (tok[i] != '.' && tok[i] != '#')
+      return -1;
+  strcpy(w->map, tok);
+  for (int i = 0; i < w->n; i++) {
+    tok = strtok_r(NULL, " \r\n", &save);
+    if (!tok)
+      return -1;
+    const char *p = tok;
+    Tank *t = &w->t[i];
+    if (!number(&p, ',', &t->team) || !number(&p, ',', &t->x) ||
+        !number(&p, ',', &t->y) || !number(&p, ',', &t->hp) ||
+        !number(&p, 0, &t->range) || t->team < 0 || t->team > 1 || t->x < 0 ||
+        t->x >= w->w || t->y < 0 || t->y >= w->h || t->hp < 0 ||
+        t->hp > 100000 || t->range < 1 || t->range > MAXW * 2)
+      return -1;
+  }
+  return strtok_r(NULL, " \r\n", &save) ? -1 : 0;
+}
+int connect_to(const char *addr, const char *port) {
+  char *end;
+  long p = strtol(port, &end, 10);
+  struct sockaddr_in a = {.sin_family = AF_INET,
+                          .sin_port = htons((unsigned short)p)};
+  if (*end || p < 1 || p > 65535 || inet_pton(AF_INET, addr, &a.sin_addr) != 1)
+    return -1;
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0)
+    return -1;
+  if (connect(fd, (void *)&a, sizeof a) < 0) {
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+int send_line(int fd, const char *line) {
+  size_t n = strlen(line), off = 0;
+  while (off < n) {
+    ssize_t k = send(fd, line + off, n - off, MSG_NOSIGNAL);
+    if (k <= 0)
+      return -1;
+    off += (size_t)k;
+  }
+  return 0;
+}
